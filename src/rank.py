@@ -2,10 +2,11 @@
 
 usage: python src/rank.py
 """
-import glob, json
+import glob, json, sys
 from pathlib import Path
 
-OUT = Path("outputs")
+sys.path.insert(0, str(Path(__file__).parent))
+from config import OUT
 MAX_PER_EP_TOP10 = 2   # keep the first posts varied across the story
 
 
@@ -48,14 +49,14 @@ def main():
          f"{len(order)} promos from {len({c['episode'] for c in order})} episodes "
          f"(after removing {len(cands) - len(kept)} overlapping duplicates).",
          "Score = 0.35 hook + 0.35 cliffhanger + 0.30 standalone (judge, 1-10).", "",
-         "| # | Ep | Segment(s) | Dur | Score | H/C/S | Hook | Cliffhanger | Why |",
-         "|---|---|---|---|---|---|---|---|---|"]
+         "| # | Ep | Segment(s) | Dur | Score | H/C/S | Source | Hook | Cliffhanger | Why |",
+         "|---|---|---|---|---|---|---|---|---|---|"]
     for c in order:
         j = c["judge"]
         seg = "; ".join(f"ep{s['episode']} {fmt(s['start'])}-{fmt(s['end'])}" for s in c["segments"])
         cell = lambda s: str(s).replace("|", "/").replace("\n", " ")
         L.append(f"| {c['rank']} | {c['episode']} | {seg} | {c['dur']:.0f}s | {c['score']:.1f} | "
-                 f"{j['hook']:.0f}/{j['cliffhanger']:.0f}/{j['standalone']:.0f} | {cell(c['hook'])} | "
+                 f"{j['hook']:.0f}/{j['cliffhanger']:.0f}/{j['standalone']:.0f} | {c.get('source', 'llm')} | {cell(c['hook'])} | "
                  f"{cell(c['cliffhanger'])} | {cell(c['why'])} |")
     (OUT / "promos_ranked.md").write_text("\n".join(L) + "\n")
     print(f"{len(order)} promos ranked -> outputs/promos_ranked.md")

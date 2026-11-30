@@ -1,17 +1,17 @@
-"""Propose -> validate -> judge, per episode.
+"""Propose (LLM) + last-40s (rule) -> validate/repair -> judge, per episode.
 
 usage: python src/pipeline.py 50        (one episode)
        python src/pipeline.py 1 50      (range, inclusive)
 """
-import json, re, sys
+import json, os, random, re, statistics, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from llm import chat_json, default_model
-from prompts import PROPOSE, JUDGE
-from windows import load, episode_text, span, first_seconds, beat_line, MIN_D, MAX_D
+from prompts import PROPOSE, JUDGE, REPAIR
+from windows import load, episode_text, span, first_seconds, beat_line, last_window, MIN_D, MAX_D
 
-OUT = Path("outputs")
+from config import OUT
 W = {"hook": 0.35, "cliffhanger": 0.35, "standalone": 0.30}   # code decides the weighting, not the LLM
 
 
@@ -20,7 +20,8 @@ def combined(s):
 
 
 def fit(ep, s):
-    """If the model's arithmetic was off, extend/trim by whole beats. The judge re-scores the real clip anyway."""
+    """Last-resort repair by code: extend/trim by whole beats. Can cut the hook (trims the start) or move the cut past
+    the cliffhanger (extends the end), which is why repair() asks the model first. The judge re-scores the real clip."""
     ids = [b["id"] for b in ep["beats"]]
     i, j, rep = ids.index(s["first"]), ids.index(s["last"]), False
     while s["dur"] < MIN_D and (j + 1 < len(ids) or i > 0):
@@ -49,7 +50,7 @@ def clip_card(ep, c, cid):
 def judge(items, model=None):
     """items: list of (ep, clip, clip_id). One call for all of them. Returns {clip_id: scores}."""
     user = "\n".join(clip_card(ep, c, cid) for ep, c, cid in items)
-    out = chat_json(JUDGE, user, temperature=0.0, model=model)
+    out = chat_json(JUDGE, user, temperature=0.0, model=model, role="judge")
     res = {}
     for s in out.get("scores", []):
         try:
@@ -79,8 +80,15 @@ def propose(n, log):
             entry["issue"] = f"rejected: {e}"; log.append(entry); continue
         if not c["valid"]:
             before = c["dur"]
-            c, _ = fit(ep, c)
-            entry["issue"] = f"duration {before:.1f}s out of range -> refit to {c['dur']:.1f}s"
+            c2 = repair(ep, user, p, c)
+            if c2 and c2["valid"]:
+                c = c2
+                entry["issue"] = f"duration {before:.1f}s out of range -> model repaired to {c['dur']:.1f}s"
+                entry["repaired_by"] = "model"
+            else:
+                c, _ = fit(ep, c)
+                entry["issue"] = f"duration {before:.1f}s out of range -> model repair failed, code refit to {c['dur']:.1f}s"
+                entry["repaired_by"] = "code"
             if not c["valid"]:
                 entry["issue"] += " (still invalid, dropped)"; log.append(entry); continue
         if "issue" in entry:
@@ -89,31 +97,75 @@ def propose(n, log):
             continue
         seen.add((c["first"], c["last"]))
         fs = first_seconds(ep, c["start"])
-        c.update(hook=p.get("hook", ""), cliffhanger=p.get("cliffhanger", ""), why=p.get("why", ""),
+        c.update(source="llm", hook=p.get("hook", ""), cliffhanger=p.get("cliffhanger", ""), why=p.get("why", ""),
                  segments=[{"episode": n, "start": c["start"], "end": c["end"]}],
                  opening_line=fs[0]["text"] if fs else "", closing_line=clip_beats(ep, c)[-1]["text"],
                  model=default_model())
         cands.append(c)
+    # free rule-based candidate: episodes are written to end on a cliffhanger. The judge decides if it beats the LLM's picks.
+    lw = last_window(ep)
+    if lw["valid"] and (lw["first"], lw["last"]) not in seen:
+        fs = first_seconds(ep, lw["start"])
+        lw.update(source="rule:last40", hook=fs[0]["text"] if fs else "", cliffhanger=clip_beats(ep, lw)[-1]["text"],
+                  why="episode ending (rule-based candidate)", segments=[{"episode": n, "start": lw["start"], "end": lw["end"]}],
+                  opening_line=fs[0]["text"] if fs else "", closing_line=clip_beats(ep, lw)[-1]["text"], model=default_model())
+        cands.append(lw)
     return cands
 
 
+def repair(ep, episode_prompt, p, c):
+    """1 extra LLM call per out-of-range clip: tell the model the measured duration and let it re-pick beats.
+    The model knows which beat is the hook and which is the cliffhanger; code trimming does not."""
+    msg = (f"{episode_prompt}\n\nYOUR PICK: {p.get('start_beat')} -> {p.get('end_beat')} "
+           f"(hook: {p.get('hook', '')}; cliffhanger: {p.get('cliffhanger', '')})\n"
+           f"MEASURED DURATION: {c['dur']:.1f}s (must be 20-60s)")
+    try:
+        r = chat_json(REPAIR, msg)
+        return span(ep, r["start_beat"], r["end_beat"])
+    except Exception:
+        return None
+
+
+def judge_clips(clips, idf, log=None):
+    """Score clips JUDGE_BATCH per call. With JUDGE_REPEATS=N (default 1) every clip is scored N times, each repeat in a
+    differently shuffled batch, and the scores are averaged. Why: a clip's score shifts ~1 point depending on which
+    other clips share its batch (measured), so one pass is noisy. score_sd = that clip's spread across repeats."""
+    reps = max(1, int(os.getenv("JUDGE_REPEATS", "1")))
+    runs = {i: [] for i in range(len(clips))}
+    for r in range(reps):
+        order = list(range(len(clips)))
+        if r:   # repeat 0 keeps the original order (so it reuses the cache); later repeats reshuffle
+            random.Random(r).shuffle(order)
+        for b in range(0, len(order), JUDGE_BATCH):
+            idx = order[b:b + JUDGE_BATCH]
+            items = [(load(clips[i]["episode"]), clips[i], idf(i)) for i in idx]
+            try:
+                scores = judge(items)
+            except Exception as e:
+                print(f"judge repeat {r} batch {b // JUDGE_BATCH}: FAILED {type(e).__name__}: {str(e)[:200]}", flush=True)
+                if log is not None: log.append({"issue": f"judge batch failed: {e}"})
+                continue
+            for i in idx:
+                if idf(i) in scores:
+                    runs[i].append(scores[idf(i)])
+        print(f"judge repeat {r + 1}/{reps} done", flush=True)
+    for i, c in enumerate(clips):
+        rs = runs[i]
+        if not rs:
+            if log is not None: log.append({"episode": c["episode"], "issue": f"judge skipped clip {idf(i)}"})
+            continue
+        j = {k: round(statistics.mean(x[k] for x in rs), 2) for k in W}
+        j["problem"] = rs[0].get("problem", "")
+        j["score"] = combined(j)
+        j["runs"] = len(rs)
+        if len(rs) > 1:
+            j["score_sd"] = round(statistics.stdev(x["score"] for x in rs), 2)
+        c["judge"] = j; c["score"] = j["score"]
+    return [c for c in clips if "score" in c]
+
+
 def judge_all(cands, log):
-    """Score every candidate, JUDGE_BATCH clips per call. Clip ids are unique across episodes."""
-    for i in range(0, len(cands), JUDGE_BATCH):
-        batch = cands[i:i + JUDGE_BATCH]
-        items = [(load(c["episode"]), c, f"E{c['episode']}P{i + k}") for k, c in enumerate(batch)]
-        try:
-            scores = judge(items)
-        except Exception as e:
-            print(f"judge batch {i // JUDGE_BATCH}: FAILED {type(e).__name__}: {str(e)[:200]}", flush=True)
-            log.append({"issue": f"judge batch failed: {e}"}); continue
-        for ep, c, cid in items:
-            if cid in scores:
-                c["judge"] = scores[cid]; c["score"] = scores[cid]["score"]
-            else:
-                log.append({"episode": c["episode"], "issue": f"judge skipped clip {cid}"})
-        print(f"judged {min(i + JUDGE_BATCH, len(cands))}/{len(cands)}", flush=True)
-    return [c for c in cands if "score" in c]
+    return judge_clips(cands, lambda i: f"E{cands[i]['episode']}P{i}", log)
 
 
 def main():

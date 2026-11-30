@@ -2,13 +2,19 @@ import json, re, sys
 from pathlib import Path
 
 HEAD = re.compile(r"^\*\*(.+?):\*\*\s*$")
-TIME = re.compile(r"Start:\s*\((\d+):(\d+(?:\.\d+)?)\)\s*\|\s*End:\s*\((\d+):(\d+(?:\.\d+)?)\)")
-SCENE_TS = re.compile(r"Scene (start|end):\s*(\d+):(\d+(?:\.\d+)?)")
+TS = r"(\d+(?::\d+){1,2}(?:\.\d+)?)"   # m:ss.s or h:mm:ss.s
+TIME = re.compile(rf"Start:\s*\({TS}\)\s*\|\s*End:\s*\({TS}\)")
+SCENE_TS = re.compile(rf"Scene (start|end):\s*{TS}")
 NONSPEECH = {"CAMERA", "ACTION", "SOUND FX", "SFX", "MUSIC"}
 
 
-def _sec(m, s):
-    return int(m) * 60 + float(s)
+def _sec(ts):
+    """'01:05.2' -> 65.2, '1:01:05.2' -> 3665.2"""
+    *rest, s = ts.split(":")
+    out = float(s)
+    for k, p in enumerate(reversed(rest), 1):
+        out += int(p) * 60 ** k
+    return out
 
 
 def parse_episode(path):
@@ -16,7 +22,13 @@ def parse_episode(path):
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     text = "\n".join(lines)
     m = re.search(r"EPISODE NUMBER:\s*Episode\s*(\d+)", text)
-    num = int(m.group(1)) if m else int(re.search(r"episode-(\d+)", path.name).group(1))
+    if m:
+        num = int(m.group(1))
+    else:   # fall back to the first number in the file name
+        fm = re.search(r"(\d+)", path.stem)
+        if not fm:
+            raise ValueError(f"{path.name}: no 'EPISODE NUMBER:' line and no number in the file name")
+        num = int(fm.group(1))
     ep = {"file": path.name, "episode": num, "logline": "", "continuity": "",
           "scenes": [], "blocks": [], "warnings": []}
 
@@ -46,7 +58,7 @@ def parse_episode(path):
             ep["scenes"][-1]["heading"] = line.split(":", 1)[1].strip(); continue
         st = SCENE_TS.match(line)
         if st and scene is not None:
-            ep["scenes"][-1][st.group(1)] = _sec(st.group(2), st.group(3)); continue
+            ep["scenes"][-1][st.group(1)] = _sec(st.group(2)); continue
         h = HEAD.match(line)
         if h:
             flush()
@@ -56,7 +68,7 @@ def parse_episode(path):
             continue
         t = TIME.search(line)
         if t and cur["start"] is None:
-            cur["start"], cur["end"] = _sec(t.group(1), t.group(2)), _sec(t.group(3), t.group(4))
+            cur["start"], cur["end"] = _sec(t.group(1)), _sec(t.group(2))
             if cur["end"] < cur["start"]:
                 ep["warnings"].append(f"end<start in {cur['label']} @ {cur['start']}")
             continue
@@ -85,10 +97,28 @@ def parse_episode(path):
     return ep
 
 
+def find_episodes(src):
+    """Any .txt that looks like an episode: named episode-* or containing an 'EPISODE NUMBER:' line."""
+    out = []
+    for f in sorted(src.rglob("*.txt")):
+        if f.name.lower().startswith("episode") or "EPISODE NUMBER:" in f.read_text(encoding="utf-8", errors="replace")[:2000]:
+            out.append(f)
+    return out
+
+
 if __name__ == "__main__":
-    src = Path(sys.argv[1] if len(sys.argv) > 1 else "data")
-    out = Path("data/parsed"); out.mkdir(parents=True, exist_ok=True)
-    files = sorted(src.rglob("episode-*.txt"))
+    sys.path.insert(0, str(Path(__file__).parent))
+    from config import PARSED as out
+    src = Path(sys.argv[1] if len(sys.argv) > 1 else "data/episodes")
+    files = find_episodes(src)
+    if not files:
+        sys.exit(f"no episode files found under {src}")
+    out.mkdir(parents=True, exist_ok=True)
+    stale = list(out.glob("ep*.json"))
+    for f in stale:   # never mix two shows: clear the previous parse first
+        f.unlink()
+    if stale:
+        print(f"cleared {len(stale)} old parsed episodes from {out}")
     print(f"found {len(files)} files")
     print("ep  dur(s)  dialog beats scenes  warnings")
     for f in files:

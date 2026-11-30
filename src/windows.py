@@ -1,11 +1,12 @@
 import json, random
 from pathlib import Path
+from config import PARSED
 
 MIN_D, MAX_D = 20.0, 60.0
 
 
-def load(n, root="data/parsed"):
-    return json.loads(Path(root, f"ep{n:02d}.json").read_text())
+def load(n, root=None):
+    return json.loads(Path(root or PARSED, f"ep{n:02d}.json").read_text())
 
 
 def beat_line(b):
@@ -54,6 +55,20 @@ def all_windows(ep, min_d=MIN_D, max_d=MAX_D):
 def random_window(ep, rng=random):
     w = all_windows(ep)
     return rng.choice(w) if w else None
+
+
+def last_window(ep, secs=40.0):
+    """Rule-based promo: the last ~40s of the episode, ending on its final dialogue/action beat.
+    Microdrama episodes are written to end on a cliffhanger, so this is the 'obvious editor shortcut' to beat."""
+    core = [b for b in ep["beats"] if b["kind"] in ("dialogue", "action")]
+    end_b = core[-1]
+    end = max(b["end"] for b in ep["beats"] if b["start"] <= end_b["start"])
+    start_b = next((b for b in core if b["start"] >= end - secs), core[0])
+    w = span(ep, start_b["id"], end_b["id"])
+    i = core.index(start_b)
+    while w["dur"] < MIN_D and i > 0:   # very short final scene: reach back further
+        i -= 1; w = span(ep, core[i]["id"], end_b["id"])
+    return w
 
 
 if __name__ == "__main__":

@@ -13,3 +13,6 @@ eval/label_sheet.md
 eval/key.json
 eval/labels.csv
 submission/
+outputs_submitted/
+eval_submitted/
+outputs_*/

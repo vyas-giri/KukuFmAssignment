@@ -31,3 +31,12 @@ Be harsh; most random clips should score 3-5. Use the full range.
 Return ONLY JSON:
 {"scores": [{"clip": "<clip id>", "hook": 0, "cliffhanger": 0, "standalone": 0,
   "problem": "biggest weakness in a few words, or 'none'"}]}"""
+
+REPAIR = """You picked a promo clip from this episode, but its measured duration is outside 20-60 seconds.
+Duration = end of last beat minus start of first beat (computed by code, so trust it).
+Pick new start/end beat IDs for the SAME moment so it lands between 20 and 60 seconds.
+Keep the hook as the first beat and the cliffhanger as the last beat if at all possible:
+if too short, add story before/after without moving past the cliffhanger; if too long, drop the least important setup.
+Use ONLY beat IDs that appear in the text.
+
+Return ONLY JSON: {"start_beat": "E01-B004", "end_beat": "E01-B019"}"""
