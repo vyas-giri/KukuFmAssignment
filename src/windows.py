@@ -21,18 +21,52 @@ def episode_text(ep):
     return "\n".join(beat_line(b) for b in ep["beats"])
 
 
+SNAP_IN, SNAP_OUT = 1.0, 1.5   # max seconds a cut may move to reach a camera-shot boundary
+TALK = ("dialogue", "sound_fx")    # beats whose audio must never be cut mid-way
+
+
+def shots(ep):
+    """Camera shots from the screenplay (CAMERA blocks). Empty if the script has none."""
+    return sorted(({"start": b["start"], "end": b["end"]} for b in ep["blocks"] if b["kind"] == "camera"),
+                  key=lambda x: x["start"])
+
+
+def snap(ep, i, j, s, e):
+    """Move the cut points out to the camera-shot boundaries around beats i..j, so the clip never cuts mid-shot.
+    The in-point moves back to the start of the shot holding the first beat (<= SNAP_IN s, so the hook is still on
+    screen in the first 3s); the out-point moves forward to the end of the shot holding the last beat (<= SNAP_OUT s).
+    A move is skipped if it would let a fragment of a neighbouring line/sound into the clip. Returns (s, e, s_ok, e_ok)."""
+    sh = shots(ep)
+    if not sh:
+        return s, e, False, False
+    bs = ep["beats"]
+    s2, e2 = s, e
+    a = next((x for x in sh if x["start"] <= s + 1e-6 < x["end"]), None)
+    if a and s - a["start"] <= SNAP_IN and not any(b["kind"] in TALK and b["end"] > a["start"] + 0.05 for b in bs[:i]):
+        s2 = a["start"]
+    z = next((x for x in sh if x["start"] < e - 1e-6 <= x["end"]), None)
+    if z and z["end"] - e <= SNAP_OUT and not any(b["kind"] in TALK and b["start"] < z["end"] - 0.05 for b in bs[j + 1:]):
+        e2 = z["end"]
+    on = lambda t, k: any(abs(x[k] - t) < 0.05 for x in sh)
+    return s2, e2, on(s2, "start"), on(e2, "end")
+
+
 def span(ep, first_id, last_id):
-    """Convert an LLM's (start_beat, end_beat) into real timestamps. Raises on hallucinated IDs."""
+    """Convert an LLM's (start_beat, end_beat) into real timestamps. Raises on hallucinated IDs.
+    beat_start/beat_end = the content; start/end = the actual cut points after snapping to camera shots."""
     idx = {b["id"]: i for i, b in enumerate(ep["beats"])}
     for x in (first_id, last_id):
         if x not in idx:
             raise ValueError(f"unknown beat id {x}")
-    if idx[first_id] > idx[last_id]:
+    i, j = idx[first_id], idx[last_id]
+    if i > j:
         raise ValueError("start beat after end beat")
-    s = ep["beats"][idx[first_id]]["start"]
-    e = max(b["end"] for b in ep["beats"][idx[first_id]:idx[last_id] + 1])
+    bs = ep["beats"][i]["start"]
+    be = max(b["end"] for b in ep["beats"][i:j + 1])
+    s, e, s_ok, e_ok = snap(ep, i, j, bs, be)
     d = e - s
     return {"episode": ep["episode"], "start": s, "end": e, "dur": round(d, 2),
+            "beat_start": bs, "beat_end": be, "beat_dur": round(be - bs, 2), "on_shot": [s_ok, e_ok],
             "valid": MIN_D <= d <= MAX_D, "first": first_id, "last": last_id}
 
 

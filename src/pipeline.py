@@ -38,18 +38,44 @@ def clip_beats(ep, c):
     return ep["beats"][ids.index(c["first"]): ids.index(c["last"]) + 1]
 
 
-def clip_card(ep, c, cid):
-    bs = clip_beats(ep, c)
-    first3 = first_seconds(ep, c["start"]) or bs[:1]
-    return (f"### CLIP {cid} ({c['dur']:.0f}s)\n"
-            f"FIRST 3 SECONDS:\n" + "\n".join(beat_line(b) for b in first3) +
-            "\nFULL CLIP:\n" + "\n".join(beat_line(b) for b in bs) +
-            f"\nLAST BEAT:\n{beat_line(bs[-1])}\n")
+def clip_parts(c):
+    """[(episode dict, beats)] per segment. A normal clip has one part; a stitched promo (c['parts']) has 2-3."""
+    if "parts" not in c:
+        ep = load(c["episode"])
+        return [(ep, clip_beats(ep, c))]
+    out = []
+    for p in c["parts"]:
+        ep = load(p["episode"])
+        out.append((ep, clip_beats(ep, p)))
+    return out
+
+
+def clip_lines(c):
+    """Beat lines of the whole promo; '--- CUT to ... ---' marks a jump in a stitched promo."""
+    L = []
+    for k, (ep, bs) in enumerate(clip_parts(c)):
+        if k:
+            L.append(f"--- CUT to ep{ep['episode']} {bs[0]['start']:.1f}s ---")
+        L += [beat_line(b) for b in bs]
+    return L
+
+
+def clip_card(c, cid):
+    """What the judge reads. Hook window = first 3s from the first beat (a camera-snap lead-in is <=1s of the same
+    shot, so the hook is already on screen)."""
+    ps = clip_parts(c)
+    ep0, bs0 = ps[0]
+    first3 = [b for b in first_seconds(ep0, c.get("beat_start", c["start"])) if b in bs0] or bs0[:1]
+    head = f"### CLIP {cid} ({c.get('beat_dur', c['dur']):.0f}s)" if len(ps) == 1 else \
+           f"### CLIP {cid} ({c['dur']:.0f}s, stitched from {len(ps)} segments with hard cuts)"
+    return (head + "\nFIRST 3 SECONDS:\n" + "\n".join(beat_line(b) for b in first3) +
+            "\nFULL CLIP:\n" + "\n".join(clip_lines(c)) +
+            f"\nLAST BEAT:\n{beat_line(ps[-1][1][-1])}\n")
 
 
 def judge(items, model=None):
-    """items: list of (ep, clip, clip_id). One call for all of them. Returns {clip_id: scores}."""
-    user = "\n".join(clip_card(ep, c, cid) for ep, c, cid in items)
+    """items: list of (clip, clip_id). One call for all of them. Returns {clip_id: scores}."""
+    user = "\n".join(clip_card(c, cid) for c, cid in items)
     out = chat_json(JUDGE, user, temperature=0.0, model=model, role="judge")
     res = {}
     for s in out.get("scores", []):
@@ -96,7 +122,7 @@ def propose(n, log):
         if (c["first"], c["last"]) in seen:
             continue
         seen.add((c["first"], c["last"]))
-        fs = first_seconds(ep, c["start"])
+        fs = first_seconds(ep, c["beat_start"])
         c.update(source="llm", hook=p.get("hook", ""), cliffhanger=p.get("cliffhanger", ""), why=p.get("why", ""),
                  segments=[{"episode": n, "start": c["start"], "end": c["end"]}],
                  opening_line=fs[0]["text"] if fs else "", closing_line=clip_beats(ep, c)[-1]["text"],
@@ -105,7 +131,7 @@ def propose(n, log):
     # free rule-based candidate: episodes are written to end on a cliffhanger. The judge decides if it beats the LLM's picks.
     lw = last_window(ep)
     if lw["valid"] and (lw["first"], lw["last"]) not in seen:
-        fs = first_seconds(ep, lw["start"])
+        fs = first_seconds(ep, lw["beat_start"])
         lw.update(source="rule:last40", hook=fs[0]["text"] if fs else "", cliffhanger=clip_beats(ep, lw)[-1]["text"],
                   why="episode ending (rule-based candidate)", segments=[{"episode": n, "start": lw["start"], "end": lw["end"]}],
                   opening_line=fs[0]["text"] if fs else "", closing_line=clip_beats(ep, lw)[-1]["text"], model=default_model())
@@ -138,7 +164,7 @@ def judge_clips(clips, idf, log=None):
             random.Random(r).shuffle(order)
         for b in range(0, len(order), JUDGE_BATCH):
             idx = order[b:b + JUDGE_BATCH]
-            items = [(load(clips[i]["episode"]), clips[i], idf(i)) for i in idx]
+            items = [(clips[i], idf(i)) for i in idx]
             try:
                 scores = judge(items)
             except Exception as e:

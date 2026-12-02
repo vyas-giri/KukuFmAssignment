@@ -16,3 +16,7 @@ submission/
 outputs_submitted/
 eval_submitted/
 outputs_*/
+
+# local notes / backups
+handoff.md
+eval_*/

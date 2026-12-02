@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from config import OUT
+from pipeline import combined   # weights W live in pipeline.py; recomputed here so a W change needs only rank.py
 MAX_PER_EP_TOP10 = 2   # keep the first posts varied across the story
 
 
@@ -15,9 +16,10 @@ def fmt(t):
 
 
 def overlap(a, b):
-    if a["episode"] != b["episode"]:
-        return 0
-    inter = max(0, min(a["end"], b["end"]) - max(a["start"], b["start"]))
+    """Share of the shorter promo that is also in the other one. Works segment by segment, so stitched promos
+    (several segments) and single clips (one segment) compare the same way."""
+    inter = sum(max(0, min(x["end"], y["end"]) - max(x["start"], y["start"]))
+                for x in a["segments"] for y in b["segments"] if x["episode"] == y["episode"])
     return inter / min(a["dur"], b["dur"])
 
 
@@ -25,8 +27,10 @@ def main():
     cands = []
     for f in sorted(glob.glob(str(OUT / "candidates_*.json"))):
         cands += json.loads(Path(f).read_text())
+    for c in cands:
+        c["score"] = combined(c["judge"])
     # later files win on exact duplicates (reruns)
-    by_key = {(c["episode"], c["first"], c["last"]): c for c in cands}
+    by_key = {c.get("key") or (c["episode"], c["first"], c["last"]): c for c in cands}
     cands = sorted(by_key.values(), key=lambda c: (-c["score"], c["episode"], c["start"]))
 
     kept = []

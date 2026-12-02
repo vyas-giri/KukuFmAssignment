@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from windows import load, random_window, beat_line, last_window
-from pipeline import judge_clips, clip_beats
+from pipeline import judge_clips, clip_lines
 from config import OUT, EVAL as EV
 
 rng = random.Random(42)
@@ -60,7 +60,7 @@ def sheet(n, vs="random"):
         cid = f"C{i:02d}"
         key[cid] = {"src": c["src"], "episode": c["episode"], "first": c["first"], "last": c["last"], "score": c["score"]}
         L.append(f"## {cid}  (ep{c['episode']}, {c['dur']:.0f}s)")
-        L += [beat_line(b) for b in clip_beats(load(c["episode"]), c)] + [""]
+        L += clip_lines(c) + [""]
         rows.append({"clip": cid, "label": ""})
     (EV / "label_sheet.md").write_text("\n".join(L))
     (EV / "key.json").write_text(json.dumps(key, indent=1))
@@ -91,6 +91,10 @@ def score():
           "Each clip scored once (JUDGE_REPEATS=1)."), "",
          "| Set | n | Mean | Hook | Cliff | Standalone | Share >= 6 |", "|---|---|---|---|---|---|---|",
          _stats("Tool, top 15", tool[:15]), _stats("Tool, all picks", tool)]
+    st_ = [c for c in tool if c.get("source") == "llm:stitch"]
+    if st_:
+        R.append(_stats("Tool, stitched promos only", st_))
+        R.append(_stats("Tool, single clips only", [c for c in tool if c.get("source") != "llm:stitch"]))
     if (OUT / "baseline.json").exists():
         R.append(_stats("Random 20-60s windows", json.loads((OUT / "baseline.json").read_text())))
     if (OUT / "last40.json").exists():
@@ -105,6 +109,12 @@ def score():
         win = sum(a > b for a, b in pairs); tie = sum(a == b for a, b in pairs)
         R += ["", f"Per episode, the LLM's best pick vs that episode's last 40s: tool wins {win}, ties {tie}, "
                   f"loses {len(pairs) - win - tie} (of {len(pairs)})."]
+    cuts = [ok for c in tool for p in c.get("parts", [c]) for ok in p.get("on_shot", [])]
+    if cuts:
+        R += ["", f"Cut points on a camera-shot boundary: {sum(cuts)}/{len(cuts)} = {sum(cuts) / len(cuts):.0%} "
+                  f"(the rest would cut mid-shot or clip a neighbouring line, so they stay on the beat)."]
+    if st_:
+        R.append(f"Stitched promos in the top 15: {sum(c.get('source') == 'llm:stitch' for c in tool[:15])}.")
     if (EV / "key.json").exists() and (EV / "labels.csv").exists():
         key = json.loads((EV / "key.json").read_text())
         labels = {r["clip"]: r["label"].strip() for r in csv.DictReader(open(EV / "labels.csv"))}
